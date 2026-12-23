@@ -203,7 +203,11 @@ Case metadata includes:
 
 When the original PCAP is still available, the GUI can compare its current SHA-256 hash with the hash stored in the case. A mismatch warns the analyst that the source capture may have changed. The saved investigation can still be reviewed if the original PCAP is unavailable.
 
-Saved case files are excluded from Git tracking by the project's `.gitignore`.
+In v1.6.1, the analyzer records a SHA-256 before packet processing and checks the source again after reading it. Saving a case preserves this original identity, even if the capture has changed or is missing. The latest verification is stored separately. Reanalyzing starts a new investigation. Legacy cases without a hash stay unverified.
+
+Case loading automatically checks absolute local capture paths with a `.pcap`, `.pcapng` or `.cap` extension. A case is still readable without its source. Saved report shortcuts are restored only for the expected filenames beside a verified source. A match verifies the capture against the stored hash and cannot authenticate the case file itself.
+
+The default case and investigation export filenames are excluded by `.gitignore`. Keep custom exports outside the repository or check Git status before staging them.
 
 ![Saved investigation case](docs/screenshots/saved-case.png)
 
@@ -713,6 +717,12 @@ Follow the interactive prompts to select and analyze PCAP files.
 
 ## Automated Regression Testing
 
+For fast checks of case saving, AI request isolation and report exports, run the following command from the project directory with dependencies installed. The checks simulate the display and provider responses and need no packet dataset or running model.
+
+```powershell
+python -m unittest -v test_reliability
+```
+
 Version 1.4 introduced `regression_test.py` for validating the six CTU-IDSEVAL-6 captures used during project testing.
 
 Run:
@@ -721,7 +731,7 @@ Run:
 python .\regression_test.py
 ```
 
-The script checks expected risk scores, assessments, core threat categories, and required investigation backends. A passing run exits with code `0`, which also makes the script suitable for future CI automation.
+The script accepts a capture directory as its first argument. Missing files are labeled `MISSING` and cause a nonzero exit. The script checks expected risk scores, assessments, core threat categories, and required investigation backends. A passing run exits with code `0`, which also makes the script suitable for future CI automation.
 
 These regression expectations describe this six-capture validation set only and are not a general detection-accuracy claim.
 
@@ -768,6 +778,8 @@ Generated reports, saved cases, PCAP captures, and other working artifacts shoul
 AI-PCAP-Security-Analyzer/
 ├── analyzer.py
 ├── gui.py
+├── case_storage.py
+├── test_reliability.py
 ├── regression_test.py
 ├── requirements.txt
 ├── README.md
@@ -815,6 +827,13 @@ AI-PCAP-Security-Analyzer/
 - Analyst dispositions and notes represent human review context and do not change the analyzer's original finding score.
 - Case Comparison highlights differences between two analyzer results and is not, by itself, a maliciousness determination.
 - The HTML case report is an investigation summary and should be reviewed alongside the underlying structured evidence when making security decisions.
+
+## Version 1.6.1
+
+- Preserve the analysis hash across edits and replace a saved case only after the new JSON has been written successfully.
+- Discard delayed local AI responses when the investigation changes or a newer request replaces them.
+- Generate capture-wide local explanations before TXT and JSON export. Analysis remains available when the model fails.
+- Use one application version for the GUI, CLI and new reports. Detection rules and scoring remain unchanged.
 
 ## Version 1.6.0
 

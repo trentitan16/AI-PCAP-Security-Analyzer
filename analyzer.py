@@ -1,4 +1,5 @@
 import pyshark
+from case_storage import fingerprint
 from collections import Counter, defaultdict
 import ipaddress
 import statistics
@@ -13,7 +14,7 @@ try:
 except ImportError:
     OpenAI = None
 
-VERSION = "4.3"
+VERSION = "1.6.1"
 
 
 def generate_ai_explanation(report_data):
@@ -624,13 +625,16 @@ def analyze_pcap(
     interactive=True,
     generate_ai=False,
     save_reports=False,
-    progress_callback=None
+    progress_callback=None,
+    local_explainer=None,
+    local_model=None
 ):
     if pcap_file is None:
         pcap_file = input("Enter the path to your PCAP file: ").strip().strip('"')
 
     print("\nReading PCAP...")
 
+    baseline = fingerprint(pcap_file)
     total_packet_count = get_total_packet_count(pcap_file)
 
     if progress_callback is not None:
@@ -1175,6 +1179,10 @@ def analyze_pcap(
 
 
     capture.close()
+    if fingerprint(pcap_file) != baseline:
+        raise RuntimeError(
+            "The capture changed during analysis. Select a stable copy and try again."
+        )
 
     if progress_callback is not None:
         progress_callback(
@@ -4142,6 +4150,7 @@ def analyze_pcap(
     # ==========================================================
 
     report_data = {
+        "source_capture": baseline,
         "analyzer": {
             "name": "AI PCAP Security Analyzer",
             "version": VERSION,
@@ -4281,29 +4290,35 @@ def analyze_pcap(
         use_ai = "y" if generate_ai else "n"
 
     ai_explanation = None
-
-    if use_ai in {"y", "yes"}:
+    ai_error = None
+    requested = use_ai in {"y", "yes"}
+    if requested:
         print("\nRequesting AI explanation...")
-
-        ai_explanation, ai_error = generate_ai_explanation(
-            report_data
-        )
-
-        if ai_explanation:
-            print("\nAI Analyst Explanation:")
-            print("=======================")
-            print(ai_explanation)
+        if local_explainer is not None:
+            try:
+                ai_explanation = local_explainer(report_data, local_model)
+                if not ai_explanation:
+                    ai_error = "Local model returned no explanation."
+            except Exception as error:
+                ai_error = str(error)
         else:
-            print(f"\n{ai_error}")
-
+            ai_explanation, ai_error = generate_ai_explanation(report_data)
+        print(ai_explanation or ai_error)
     else:
         print("AI explanation skipped.")
 
     report_data["ai_explanation"] = {
-        "requested": use_ai in {"y", "yes"},
+        "requested": requested,
         "generated": bool(ai_explanation),
         "text": ai_explanation
     }
+    if requested:
+        info = report_data["ai_explanation"]
+        info["provider"] = "Local Ollama" if local_explainer is not None else "OpenAI API"
+        if local_explainer is not None:
+            info["model"] = local_model
+        if ai_error:
+            info["error"] = ai_error
 
     if interactive:
         save_reports_choice = input(
@@ -4368,6 +4383,7 @@ def analyze_pcap(
 
             txt_file.write(
                 f"Analyzer Version: {VERSION}\n"
+                f"Source SHA-256: {baseline['sha256']}\n"
             )
 
             txt_file.write(
@@ -4925,6 +4941,13 @@ def analyze_pcap(
                 "additional security context before drawing "
                 "final conclusions.\n"
             )
+
+            if requested:
+                txt_file.write(f"\nAI provider: {info['provider']}\n")
+                if info.get("model"):
+                    txt_file.write(f"AI model: {info['model']}\n")
+                if not ai_explanation:
+                    txt_file.write("AI explanation unavailable.\n")
 
             if ai_explanation:
                 txt_file.write("\n")

@@ -170,7 +170,8 @@ def run_test(case: dict, capture_directory: Path) -> dict:
         "actual_categories": [],
     }
 
-    if not pcap_path.exists():
+    if not pcap_path.is_file():
+        result["missing"] = True
         result["errors"].append(
             f"file not found: {pcap_path}"
         )
@@ -301,7 +302,7 @@ def print_summary(results: list[dict]):
         status = (
             "PASS"
             if result["passed"]
-            else "FAIL"
+            else "MISSING" if result.get("missing") else "FAIL"
         )
 
         if result["passed"]:
@@ -326,6 +327,9 @@ def print_summary(results: list[dict]):
             f"{assessment}"
         )
 
+        if result.get("missing"):
+            print(f"    {result['filename']}")
+
     print(
         "-" * 72
     )
@@ -333,7 +337,12 @@ def print_summary(results: list[dict]):
         f"Passed: {passed}/{len(results)}"
     )
 
-    if passed == len(results):
+    missing = sum(bool(result.get("missing")) for result in results)
+    if missing:
+        print(f"Incomplete validation. Missing {missing} capture(s). "
+              f"Failed checks on available captures: {len(results) - passed - missing}.")
+        print("Supply the capture directory as the first argument and rerun.")
+    elif passed == len(results):
         print(
             "\nAll six CTU-IDSEVAL-6 regression tests passed."
         )

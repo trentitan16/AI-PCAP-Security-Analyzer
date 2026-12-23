@@ -32,3 +32,10 @@ Thumbs.db
 
 # Generated HTML investigation reports
 *_case_report.html
+
+# Investigation exports and in-progress case saves
+*_packet_evidence.csv
+*_investigation_queue.json
+*_indicators_of_interest.json
+*_indicators_of_interest.csv
+.pcapcase-*.tmp

@@ -3,7 +3,6 @@ from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
 from datetime import datetime, timezone
 import threading
-import hashlib
 import html as html_lib
 import uuid
 import asyncio
@@ -14,13 +13,13 @@ import urllib.error
 import urllib.request
 import webbrowser
 
-from analyzer import analyze_pcap, search_threat_hunt
+from analyzer import VERSION as APP_VERSION, analyze_pcap, search_threat_hunt
+from case_storage import saved_source_path, verify_capture, write_case
 
 
 CASE_FILE_TYPE = "ai-pcap-security-analyzer-case"
 CASE_FORMAT_VERSION = 2
 SUPPORTED_CASE_FORMAT_VERSIONS = {1, 2}
-APP_VERSION = "1.6.0"
 OLLAMA_API_URL = "http://127.0.0.1:11434/api/chat"
 DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
 
@@ -77,6 +76,8 @@ class PCAPAnalyzerGUI:
         self.root.minsize(950, 680)
 
         self.selected_file = None
+        self.capture_baseline = {}
+        self.ai_requests = {}
         self.report_data = None
         self.analysis_running = False
         self.txt_report_path = None
@@ -365,7 +366,7 @@ class PCAPAnalyzerGUI:
 
         version_label = ttk.Label(
             header_frame,
-            text="GUI v1.6.0",
+            text=f"GUI v{APP_VERSION}",
             style="Muted.TLabel"
         )
         version_label.pack(anchor="w", pady=(5, 0))
@@ -12574,19 +12575,6 @@ class PCAPAnalyzerGUI:
             .replace("+00:00", "Z")
         )
 
-    def calculate_file_sha256(self, file_path):
-        path = Path(file_path)
-        digest = hashlib.sha256()
-
-        with open(path, "rb") as source_file:
-            while True:
-                chunk = source_file.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-
-        return digest.hexdigest()
-
     def build_case_metadata(self, save_path):
         existing = (
             self.current_case_metadata
@@ -12622,122 +12610,17 @@ class PCAPAnalyzerGUI:
 
         return metadata
 
-    def verify_case_capture(self, capture, source_path):
-        result = {
-            "status": "missing",
-            "label": "source PCAP not found",
-            "current_sha256": None
-        }
+    def check_case_source(self):
+        verification = verify_capture(self.capture_baseline, self.selected_file)
+        verification["checked_at_utc"] = self.utc_now_string()
+        return verification
 
-        if not source_path:
-            return result
-
-        path = Path(source_path)
-
-        try:
-            if not path.exists():
-                return result
-        except OSError:
-            return result
-
-        stored_hash = str(
-            capture.get("sha256") or ""
-        ).strip().lower()
-
-        if stored_hash:
-            try:
-                current_hash = self.calculate_file_sha256(path)
-            except Exception as error:
-                return {
-                    "status": "error",
-                    "label": f"verification error: {error}",
-                    "current_sha256": None
-                }
-
-            if current_hash.lower() == stored_hash:
-                return {
-                    "status": "verified",
-                    "label": "SHA-256 verified",
-                    "current_sha256": current_hash
-                }
-
-            return {
-                "status": "mismatch",
-                "label": "SHA-256 mismatch",
-                "current_sha256": current_hash
-            }
-
-        # Backward compatibility for the first v1.5 case format, which
-        # did not yet save a cryptographic hash.
-        try:
-            stat = path.stat()
-        except OSError:
-            return {
-                "status": "unverified",
-                "label": "source available, integrity not verified",
-                "current_sha256": None
-            }
-
-        stored_size = capture.get("size_bytes")
-        stored_mtime = capture.get("modified_time_ns")
-
-        size_matches = (
-            stored_size is None
-            or stored_size == stat.st_size
-        )
-        mtime_matches = (
-            stored_mtime is None
-            or stored_mtime == stat.st_mtime_ns
-        )
-
-        if size_matches and mtime_matches:
-            return {
-                "status": "legacy_match",
-                "label": "legacy metadata match, no saved SHA-256",
-                "current_sha256": None
-            }
-
-        return {
-            "status": "legacy_changed",
-            "label": "source metadata changed, no saved SHA-256",
-            "current_sha256": None
-        }
-
-    def build_case_capture_metadata(self):
-        capture_path = (
-            str(self.selected_file)
-            if self.selected_file
-            else None
-        )
-
-        metadata = {
-            "path": capture_path,
-            "name": (
-                self.selected_file.name
-                if self.selected_file
-                else None
-            ),
-            "exists_at_save": False,
-            "size_bytes": None,
-            "modified_time_ns": None,
-            "hash_algorithm": "SHA-256",
-            "sha256": None
-        }
-
-        if self.selected_file:
-            try:
-                if self.selected_file.exists():
-                    stat = self.selected_file.stat()
-                    metadata["exists_at_save"] = True
-                    metadata["size_bytes"] = stat.st_size
-                    metadata["modified_time_ns"] = stat.st_mtime_ns
-                    metadata["sha256"] = self.calculate_file_sha256(
-                        self.selected_file
-                    )
-            except (OSError, IOError):
-                pass
-
-        return metadata
+    def set_case_status(self, verification):
+        metadata = self.current_case_metadata or {}
+        name = metadata.get("case_name", "Unsaved investigation case")
+        case_id = str(metadata.get("case_id") or "")[:8]
+        prefix = f"Case: {name}  •  ID {case_id}" if case_id else name
+        self.case_status_label.config(text=f"{prefix}  •  {verification['label']}")
 
     def build_case_queue_records(self):
         self.persist_current_queue_note(
@@ -12808,6 +12691,12 @@ class PCAPAnalyzerGUI:
         if not save_path:
             return
 
+        if Path(save_path).suffix.lower() != ".json":
+            messagebox.showerror("Case Save Failed", "Choose a JSON case filename.")
+            return
+        verification = self.check_case_source()
+        capture = dict(self.capture_baseline)
+        capture["exists_at_save"] = verification["status"] not in {"missing", "error"}
         case_metadata = self.build_case_metadata(
             save_path
         )
@@ -12820,23 +12709,14 @@ class PCAPAnalyzerGUI:
                 "last_saved_at_utc"
             ],
             "case_metadata": case_metadata,
-            "capture": self.build_case_capture_metadata(),
+            "capture": capture,
+            "source_verification": verification,
             "analysis_report": self.report_data,
             "investigation_queue": self.build_case_queue_records()
         }
 
         try:
-            with open(
-                save_path,
-                "w",
-                encoding="utf-8"
-            ) as case_file:
-                json.dump(
-                    case_data,
-                    case_file,
-                    indent=2,
-                    default=str
-                )
+            write_case(save_path, case_data)
         except Exception as error:
             messagebox.showerror(
                 "Case Save Failed",
@@ -12848,13 +12728,7 @@ class PCAPAnalyzerGUI:
         self.current_case_path = Path(save_path)
         self.current_case_metadata = case_metadata
 
-        self.case_status_label.config(
-            text=(
-                f"Case: {case_metadata.get('case_name', 'Investigation')}  •  "
-                f"ID {case_metadata.get('case_id', '')[:8]}  •  "
-                "source SHA-256 saved"
-            )
-        )
+        self.set_case_status(verification)
 
         self.status_label.config(
             text=(
@@ -12871,7 +12745,7 @@ class PCAPAnalyzerGUI:
         messagebox.showinfo(
             "Case Saved",
             "Investigation case saved successfully.\n\n"
-            f"{save_path}"
+            f"{save_path}\n\nSource integrity: {verification['label']}"
         )
 
     def normalize_loaded_queue_records(self, records):
@@ -12950,58 +12824,26 @@ class PCAPAnalyzerGUI:
             state="disabled"
         )
 
-        export_info = report.get(
-            "report_export",
-            {}
-        )
-
-        path_settings = [
-            (
-                "txt_path",
-                "txt_report_path",
-                self.open_txt_button
-            ),
-            (
-                "json_path",
-                "json_report_path",
-                self.open_json_button
-            ),
-            (
-                "csv_path",
-                "csv_report_path",
-                self.open_csv_button
-            )
-        ]
-
-        any_report_available = False
-
-        for report_key, attr_name, button in path_settings:
-            raw_path = export_info.get(
-                report_key
-            )
-
-            if not raw_path:
+        # Never open an arbitrary path supplied by a case. Only restore
+        # the standard filenames beside this local capture.
+        export_info = report.get("report_export", {})
+        source = self.selected_file
+        if not source or not isinstance(export_info, dict):
+            return
+        for kind, suffix in (
+            ("txt", "_security_report.txt"),
+            ("json", "_security_report.json"),
+            ("csv", "_packet_evidence.csv"),
+        ):
+            expected = source.with_name(source.stem + suffix)
+            saved = export_info.get(f"{kind}_path")
+            if not isinstance(saved, str) or Path(saved) != expected:
                 continue
-
-            path = Path(raw_path)
-
-            if not path.exists():
+            if expected.is_symlink() or not expected.is_file():
                 continue
-
-            setattr(
-                self,
-                attr_name,
-                str(path)
-            )
-            button.config(
-                state="normal"
-            )
-            any_report_available = True
-
-        if any_report_available:
-            self.open_folder_button.config(
-                state="normal"
-            )
+            setattr(self, f"{kind}_report_path", str(expected))
+            getattr(self, f"open_{kind}_button").config(state="normal")
+            self.open_folder_button.config(state="normal")
 
     def load_investigation_case(self):
         if self.analysis_running:
@@ -13103,7 +12945,7 @@ class PCAPAnalyzerGUI:
             loaded_case_metadata = {
                 "case_id": str(uuid.uuid4()),
                 "case_name": Path(
-                    capture.get("name") or "pcap-investigation"
+                    str(capture.get("name") or "pcap-investigation")
                 ).stem,
                 "created_at_utc": legacy_saved_at,
                 "last_saved_at_utc": legacy_saved_at,
@@ -13113,35 +12955,20 @@ class PCAPAnalyzerGUI:
                 )
             }
 
-        capture_path = capture.get(
-            "path"
-        )
-        capture_name = capture.get(
-            "name"
-        ) or "Loaded PCAP Case"
-
+        source = saved_source_path(capture.get("path"))
+        capture_name = str(capture.get("name") or "Loaded PCAP Case")
         self.clear_results()
-
-        if capture_path:
-            self.selected_file = Path(
-                capture_path
-            )
-        else:
-            self.selected_file = Path(
-                capture_name
-            )
-
-        source_available = False
-
-        try:
-            source_available = self.selected_file.exists()
-        except OSError:
-            source_available = False
-
-        verification = self.verify_case_capture(
-            capture,
-            self.selected_file if source_available else None
-        )
+        self.selected_file = source
+        self.capture_baseline = dict(capture)
+        # The embedded analysis identity takes precedence over save-time
+        # metadata. Older cases without a hash stay explicitly unverified.
+        identity = report.get("source_capture")
+        if isinstance(identity, dict) and identity.get("sha256"):
+            for key in ("sha256", "size_bytes", "modified_time_ns", "hash_algorithm"):
+                if key in identity:
+                    self.capture_baseline[key] = identity[key]
+        verification = self.check_case_source()
+        source_available = verification["status"] not in {"missing", "error"}
 
         file_display_name = (
             self.selected_file.name
@@ -13185,13 +13012,7 @@ class PCAPAnalyzerGUI:
         )
         self.current_case_metadata = loaded_case_metadata
 
-        self.case_status_label.config(
-            text=(
-                f"Case: {loaded_case_metadata.get('case_name', 'Investigation')}  •  "
-                f"ID {loaded_case_metadata.get('case_id', '')[:8]}  •  "
-                f"{verification.get('label', 'source not verified')}"
-            )
-        )
+        self.set_case_status(verification)
 
         self.display_results(
             report
@@ -13209,9 +13030,8 @@ class PCAPAnalyzerGUI:
         self.refresh_investigation_queue()
         self.refresh_case_timeline()
 
-        self.restore_case_report_paths(
-            report
-        )
+        if verification["status"] == "verified":
+            self.restore_case_report_paths(report)
 
         self.progress_bar.config(
             value=100
@@ -13305,6 +13125,8 @@ class PCAPAnalyzerGUI:
         self.clear_results()
 
     def clear_results(self):
+        self.capture_baseline = {}
+        self.ai_requests.clear()
         self.report_data = None
         self.current_case_path = None
         self.current_case_metadata = None
@@ -14076,49 +13898,47 @@ class PCAPAnalyzerGUI:
             self.ai_summary_tab
         )
 
-        worker = threading.Thread(
-            target=self.case_ai_summary_worker,
-            args=(model,),
-            daemon=True
+        self.request_case_ai(
+            "summary", None, model, self.build_local_ai_case_summary_prompt(),
+            self.case_ai_summary_finished
         )
-        worker.start()
 
-    def case_ai_summary_worker(self, model):
-        try:
-            prompt = self.build_local_ai_case_summary_prompt()
-            result = self.call_ollama_chat(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a defensive network security analyst "
-                            "assistant. Explain supplied evidence accurately, "
-                            "conservatively, and without overstating certainty."
-                        )
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                model=model,
-                timeout=300
-            )
-            self.root.after(
-                0,
-                self.case_ai_summary_finished,
-                True,
-                model,
-                result
-            )
-        except Exception as error:
-            self.root.after(
-                0,
-                self.case_ai_summary_finished,
-                False,
-                model,
-                str(error)
-            )
+    def request_case_ai(self, kind, identifier, model, prompt, callback):
+        """Freeze the prompt on the UI thread. Discard superseded completions."""
+        key = (kind, identifier)
+        token = object()
+        self.ai_requests[key] = token
+
+        def finish(success, detail):
+            # clear_results invalidates pending work even when the next case
+            # reuses the same IP address or finding ID.
+            if self.ai_requests.get(key) is not token:
+                return
+            del self.ai_requests[key]
+            if kind == "summary":
+                callback(success, model, detail)
+            else:
+                callback(success, identifier, model, detail)
+
+        def run():
+            try:
+                detail = self.call_ollama_chat(
+                    [
+                        {"role": "system", "content": (
+                            "You are a defensive network security analyst assistant. "
+                            "Explain supplied evidence accurately and conservatively. "
+                            "Separate observed evidence from interpretation."
+                        )},
+                        {"role": "user", "content": prompt},
+                    ],
+                    model=model, timeout=300
+                )
+                success = True
+            except Exception as error:
+                success, detail = False, str(error)
+            self.root.after(0, finish, success, detail)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def case_ai_summary_finished(self, success, model, detail):
         self.generate_case_ai_summary_button.config(
@@ -14403,49 +14223,10 @@ class PCAPAnalyzerGUI:
             self.finding_ai_frame
         )
 
-        threading.Thread(
-            target=self.run_current_finding_ai_worker,
-            args=(finding_snapshot, finding_id, model),
-            daemon=True
-        ).start()
-
-    def run_current_finding_ai_worker(self, finding, finding_id, model):
-        try:
-            response = self.call_ollama_chat(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a defensive network security analyst "
-                            "assistant. Be accurate, conservative, and clearly "
-                            "separate observed evidence from interpretation."
-                        )
-                    },
-                    {
-                        "role": "user",
-                        "content": self.build_local_ai_finding_prompt(finding)
-                    }
-                ],
-                model=model,
-                timeout=300
-            )
-            self.root.after(
-                0,
-                self.current_finding_ai_finished,
-                True,
-                finding_id,
-                model,
-                response
-            )
-        except Exception as error:
-            self.root.after(
-                0,
-                self.current_finding_ai_finished,
-                False,
-                finding_id,
-                model,
-                str(error)
-            )
+        self.request_case_ai(
+            "finding", finding_id, model, self.build_local_ai_finding_prompt(finding_snapshot),
+            self.current_finding_ai_finished
+        )
 
     def current_finding_ai_finished(
         self,
@@ -14532,49 +14313,10 @@ class PCAPAnalyzerGUI:
             self.host_ai_frame
         )
 
-        threading.Thread(
-            target=self.run_current_host_ai_worker,
-            args=(host_snapshot, ip, model),
-            daemon=True
-        ).start()
-
-    def run_current_host_ai_worker(self, host, ip, model):
-        try:
-            response = self.call_ollama_chat(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a defensive network security analyst "
-                            "assistant. Be accurate, conservative, and clearly "
-                            "separate observed evidence from interpretation."
-                        )
-                    },
-                    {
-                        "role": "user",
-                        "content": self.build_local_ai_host_prompt(host)
-                    }
-                ],
-                model=model,
-                timeout=300
-            )
-            self.root.after(
-                0,
-                self.current_host_ai_finished,
-                True,
-                ip,
-                model,
-                response
-            )
-        except Exception as error:
-            self.root.after(
-                0,
-                self.current_host_ai_finished,
-                False,
-                ip,
-                model,
-                str(error)
-            )
+        self.request_case_ai(
+            "host", ip, model, self.build_local_ai_host_prompt(host_snapshot),
+            self.current_host_ai_finished
+        )
 
     def current_host_ai_finished(
         self,
@@ -14767,6 +14509,12 @@ class PCAPAnalyzerGUI:
         if self.analysis_running:
             return
 
+        if self.report_data and not messagebox.askyesno(
+            "Run a new analysis?",
+            "A successful run replaces this investigation, including unsaved notes. "
+            "Continue with a new analysis?"
+        ):
+            return
         self.analysis_running = True
 
         self.analysis_generate_ai = self.generate_ai_var.get()
@@ -14830,68 +14578,31 @@ class PCAPAnalyzerGUI:
 
         analysis_thread.start()
 
+    def explain_before_export(self, report, model):
+        self.root.after(
+            0, self.status_label.config,
+            {"text": f"Core analysis complete | Generating local AI explanation with {model}..."}
+        )
+        return self.generate_local_ai_analysis_explanation(report, model)
+
     def run_analysis_worker(self):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
         try:
-            use_openai = (
-                self.analysis_generate_ai
-                and self.analysis_ai_provider == "OpenAI API"
-            )
-
+            local = self.analysis_ai_provider == "Local Ollama"
             report = analyze_pcap(
                 str(self.selected_file),
                 interactive=False,
-                generate_ai=use_openai,
+                generate_ai=(self.analysis_generate_ai and
+                             (local or self.analysis_ai_provider == "OpenAI API")),
                 save_reports=self.analysis_save_reports,
-                progress_callback=self.handle_progress_update
+                progress_callback=self.handle_progress_update,
+                local_explainer=self.explain_before_export if local else None,
+                local_model=self.analysis_ollama_model if local else None,
             )
-
             if not report:
-                raise ValueError(
-                    "The analyzer did not return report data."
-                )
-
-            if (
-                self.analysis_generate_ai
-                and self.analysis_ai_provider == "Local Ollama"
-            ):
-                self.root.after(
-                    0,
-                    self.status_label.config,
-                    {
-                        "text": (
-                            "Core analysis complete | Generating local AI "
-                            f"explanation with {self.analysis_ollama_model}..."
-                        )
-                    }
-                )
-
-                try:
-                    explanation = (
-                        self.generate_local_ai_analysis_explanation(
-                            report,
-                            self.analysis_ollama_model
-                        )
-                    )
-
-                    report["ai_explanation"] = {
-                        "requested": True,
-                        "generated": True,
-                        "provider": "Local Ollama",
-                        "model": self.analysis_ollama_model,
-                        "text": explanation
-                    }
-                except Exception as ai_error:
-                    report["ai_explanation"] = {
-                        "requested": True,
-                        "generated": False,
-                        "provider": "Local Ollama",
-                        "model": self.analysis_ollama_model,
-                        "text": "",
-                        "error": str(ai_error)
-                    }
+                raise ValueError("The analyzer did not return report data.")
 
             self.root.after(
                 0,
@@ -14951,12 +14662,16 @@ class PCAPAnalyzerGUI:
         )
 
     def analysis_finished(self, report):
+        self.clear_results()
         self.report_data = report
-        self.current_case_path = None
-        self.current_case_metadata = None
-
+        self.capture_baseline = {
+            **report["source_capture"],
+            "path": str(self.selected_file),
+            "name": self.selected_file.name,
+        }
+        self.file_label.config(text=self.selected_file.name)
         self.case_status_label.config(
-            text="Unsaved investigation case"
+            text="Unsaved investigation case  •  SHA-256 recorded at analysis"
         )
 
         self.progress_bar.config(value=100)
@@ -15236,16 +14951,9 @@ class PCAPAnalyzerGUI:
             )
         )
 
-        integrity_status = (
-            str(
-                self.case_status_label.cget("text")
-            )
-            if hasattr(
-                self,
-                "case_status_label"
-            )
-            else "Not available"
-        )
+        verification = self.check_case_source()
+        self.set_case_status(verification)
+        integrity_status = verification["label"]
 
         assessment = str(
             summary.get(
@@ -15956,6 +15664,10 @@ code {
             + esc(source_name)
             + "<br><strong>Integrity Status:</strong> "
             + esc(integrity_status)
+            + "<br><strong>Original SHA-256:</strong> "
+            + esc(self.capture_baseline.get("sha256") or "Unavailable")
+            + "<br><strong>Checked at (UTC):</strong> "
+            + esc(verification["checked_at_utc"])
             + "<br><strong>Threat Categories:</strong> "
             + esc(
                 ", ".join(categories)
@@ -16325,7 +16037,7 @@ code {
             "ANALYSIS OVERVIEW",
             "=" * 65,
             "",
-            f"PCAP: {self.selected_file.name}",
+            f"PCAP: {self.selected_file.name if self.selected_file else self.capture_baseline.get('name', 'Unavailable')}",
             "",
             f"Overall Risk Score: "
             f"{summary.get('overall_risk_score', 0)}/100",
